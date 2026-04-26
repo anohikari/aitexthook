@@ -1,0 +1,31 @@
+<Window x:Class="AITextHook.UI.RegionSelectorWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Select Region"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="#44000000"
+        Topmost="True"
+        WindowState="Maximized"
+        Cursor="Cross"
+        ShowInTaskbar="False">
+    <Canvas x:Name="RootCanvas">
+        <!-- Semi-transparent selection rectangle drawn in code-behind -->
+        <Rectangle x:Name="SelectionRect"
+                   Stroke="#FF00BFFF"
+                   StrokeThickness="2"
+                   Fill="#330080FF"
+                   Visibility="Collapsed"/>
+        <TextBlock x:Name="HintText"
+                   Text="Click and drag to select the text region. Press Escape to cancel."
+                   Foreground="White"
+                   FontSize="16"
+                   FontWeight="Bold"
+                   Canvas.Left="20"
+                   Canvas.Top="20">
+            <TextBlock.Effect>
+                <DropShadowEffect Color="Black" BlurRadius="4" ShadowDepth="2"/>
+            </TextBlock.Effect>
+        </TextBlock>
+    </Canvas>
+</Window>
