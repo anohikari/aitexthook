@@ -49,8 +49,8 @@ public sealed class WindowsOcrEngine
 
         var result = await _engine.RecognizeAsync(softwareBitmap);
 
-        // Join all lines; preserve line breaks so callers can choose how to handle them
-        return string.Join("\n", result.Lines.Select(l => l.Text)).Replace(" ", "");
+        // Join all lines without preserving line breaks
+        return string.Join("", result.Lines.Select(l => l.Text)).Replace(" ", "");
     }
 
     private static byte[] BitmapToPng(Bitmap bmp)

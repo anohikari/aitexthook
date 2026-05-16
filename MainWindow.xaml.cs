@@ -1,14 +1,17 @@
-﻿using System.Windows;
+﻿using System.Diagnostics;
+using System.Windows;
 using AITextHook.Capture;
 using AITextHook.Ocr;
 using AITextHook.Settings;
 using AITextHook.UI;
+using AITextHook.Web;
 
 namespace AITextHook;
 
 public partial class MainWindow : Window
 {
     private readonly AppSettings _settings = new();
+    private readonly OcrWebServer _webServer = new();
     private WindowsOcrEngine? _ocr;
     private ScanLoop? _scanLoop;
     private bool _isRunning;
@@ -17,7 +20,12 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        Closed += (_, _) => _scanLoop?.Dispose();
+        _webServer.Start(5000);
+        Closed += (_, _) =>
+        {
+            _scanLoop?.Dispose();
+            _webServer.Stop();
+        };
     }
 
     private void SelectRegionBtn_Click(object sender, RoutedEventArgs e)
@@ -82,16 +90,27 @@ public partial class MainWindow : Window
 
     private void OnTextDetected(string text)
     {
-        // Already on a background thread — marshal to UI thread
+        // Broadcast to browser clients (thread-safe, no UI dispatch needed)
+        _webServer.Broadcast(text);
+
+        // Marshal to UI thread for WPF controls
         Dispatcher.Invoke(() =>
         {
             if (text == _lastText) return;
             _lastText = text;
 
             LastTextBox.Text = text;
-            Clipboard.SetText(text);
-            StatusLabel.Text = $"Copied at {DateTime.Now:HH:mm:ss}";
+
+            if (ClipboardCheckBox.IsChecked == true)
+                Clipboard.SetText(text);
+
+            StatusLabel.Text = $"Sent to browser at {DateTime.Now:HH:mm:ss}";
         });
+    }
+
+    private void OpenBrowserBtn_Click(object sender, RoutedEventArgs e)
+    {
+        Process.Start(new ProcessStartInfo("http://localhost:5000/") { UseShellExecute = true });
     }
 
     private int ParseInterval()

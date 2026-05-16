@@ -1,0 +1,343 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
+
+namespace AITextHook.Web;
+
+/// <summary>
+/// Lightweight embedded HTTP + WebSocket server that serves a live OCR output page.
+/// </summary>
+public sealed class OcrWebServer : IDisposable
+{
+    private HttpListener? _listener;
+    private CancellationTokenSource? _cts;
+    private Task? _acceptTask;
+    private readonly ConcurrentDictionary<WebSocket, byte> _clients = new();
+    private readonly int _maxHistory;
+
+    public OcrWebServer(int maxHistory = 50)
+    {
+        _maxHistory = maxHistory;
+    }
+
+    // ── Lifecycle ────────────────────────────────────────────────────────────
+
+    public void Start(int port = 5000)
+    {
+        if (_listener is { IsListening: true }) return;
+
+        _cts = new CancellationTokenSource();
+        _listener = new HttpListener();
+        _listener.Prefixes.Add($"http://localhost:{port}/");
+        _listener.Start();
+
+        _acceptTask = AcceptLoopAsync(_cts.Token);
+    }
+
+    public void Stop()
+    {
+        _cts?.Cancel();
+        try { _listener?.Stop(); } catch { /* ignore */ }
+    }
+
+    public void Dispose() => Stop();
+
+    // ── Broadcast ────────────────────────────────────────────────────────────
+
+    public void Broadcast(string text)
+    {
+        if (_clients.IsEmpty) return;
+
+        var payload = JsonSerializer.Serialize(new
+        {
+            text,
+            time = DateTime.Now.ToString("HH:mm:ss")
+        });
+
+        byte[] bytes = Encoding.UTF8.GetBytes(payload);
+        var segment = new ArraySegment<byte>(bytes);
+
+        foreach (var (ws, _) in _clients)
+        {
+            _ = SendSafeAsync(ws, segment);
+        }
+    }
+
+    private async Task SendSafeAsync(WebSocket ws, ArraySegment<byte> segment)
+    {
+        try
+        {
+            if (ws.State == WebSocketState.Open)
+                await ws.SendAsync(segment, WebSocketMessageType.Text, true, CancellationToken.None);
+        }
+        catch
+        {
+            _clients.TryRemove(ws, out _);
+        }
+    }
+
+    // ── Accept loop ──────────────────────────────────────────────────────────
+
+    private async Task AcceptLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested && _listener is { IsListening: true })
+        {
+            try
+            {
+                var context = await _listener.GetContextAsync();
+                _ = HandleRequestAsync(context, ct);
+            }
+            catch (HttpListenerException) when (ct.IsCancellationRequested) { break; }
+            catch (ObjectDisposedException) { break; }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[OcrWebServer] Accept error: {ex.Message}");
+            }
+        }
+    }
+
+    private async Task HandleRequestAsync(HttpListenerContext context, CancellationToken ct)
+    {
+        var req = context.Request;
+        var resp = context.Response;
+
+        // WebSocket upgrade request
+        if (req.IsWebSocketRequest)
+        {
+            var wsContext = await context.AcceptWebSocketAsync(null);
+            var ws = wsContext.WebSocket;
+            _clients.TryAdd(ws, 0);
+            await DrainWebSocketAsync(ws, ct);
+            _clients.TryRemove(ws, out _);
+            return;
+        }
+
+        // Serve the HTML page for GET /
+        if (req.HttpMethod == "GET" && (req.Url?.AbsolutePath == "/" || req.Url?.AbsolutePath == ""))
+        {
+            byte[] body = Encoding.UTF8.GetBytes(BuildPage());
+            resp.ContentType = "text/html; charset=utf-8";
+            resp.ContentLength64 = body.Length;
+            await resp.OutputStream.WriteAsync(body, ct);
+            resp.Close();
+            return;
+        }
+
+        resp.StatusCode = 404;
+        resp.Close();
+    }
+
+    /// <summary>
+    /// Keep the WebSocket open by reading (and discarding) incoming frames.
+    /// This lets us detect disconnects.
+    /// </summary>
+    private static async Task DrainWebSocketAsync(WebSocket ws, CancellationToken ct)
+    {
+        var buf = new byte[256];
+        var seg = new ArraySegment<byte>(buf);
+        try
+        {
+            while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
+            {
+                var result = await ws.ReceiveAsync(seg, ct);
+                if (result.MessageType == WebSocketMessageType.Close)
+                {
+                    await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None);
+                    break;
+                }
+            }
+        }
+        catch { /* client disconnected */ }
+    }
+
+    // ── Embedded HTML page ───────────────────────────────────────────────────
+
+    private string BuildPage() => $$"""
+        <!DOCTYPE html>
+        <html lang="ja">
+        <head>
+        <meta charset="UTF-8"/>
+        <meta name="viewport" content="width=device-width, initial-scale=1"/>
+        <title>AITextHook — OCR Live</title>
+        <style>
+          :root {
+            --bg: #1a1a2e;
+            --surface: #16213e;
+            --accent: #e94560;
+            --text-main: #eaeaea;
+            --text-dim: #888;
+            --border: #2a2a4e;
+          }
+          * { box-sizing: border-box; margin: 0; padding: 0; }
+          body {
+            background: var(--bg);
+            color: var(--text-main);
+            font-family: "Noto Sans JP", "Yu Gothic", "Meiryo", sans-serif;
+            display: flex;
+            flex-direction: column;
+            min-height: 100vh;
+            padding: 1.5rem;
+            gap: 1.5rem;
+          }
+          header {
+            display: flex;
+            align-items: center;
+            gap: 1rem;
+          }
+          h1 { font-size: 1.1rem; color: var(--text-dim); font-weight: 400; }
+          #status-dot {
+            width: 10px; height: 10px;
+            border-radius: 50%;
+            background: #555;
+            flex-shrink: 0;
+          }
+          #status-dot.connected { background: #4caf50; box-shadow: 0 0 6px #4caf50; }
+          #status-dot.error     { background: var(--accent); box-shadow: 0 0 6px var(--accent); }
+          #latest-card {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 1.5rem 2rem;
+          }
+          #latest-label {
+            font-size: 0.75rem;
+            text-transform: uppercase;
+            letter-spacing: 0.1em;
+            color: var(--text-dim);
+            margin-bottom: 0.75rem;
+          }
+          #latest-text {
+            font-size: clamp(1.6rem, 4vw, 2.8rem);
+            line-height: 1.5;
+            word-break: break-all;
+            min-height: 3rem;
+            transition: color 0.3s;
+          }
+          #latest-text.flash { color: var(--accent); }
+          #history-section h2 {
+            font-size: 0.85rem;
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+            color: var(--text-dim);
+            margin-bottom: 0.75rem;
+          }
+          #history-list {
+            list-style: none;
+            display: flex;
+            flex-direction: column;
+            gap: 0.4rem;
+            max-height: 55vh;
+            overflow-y: auto;
+            padding-right: 0.25rem;
+          }
+          #history-list::-webkit-scrollbar { width: 5px; }
+          #history-list::-webkit-scrollbar-track { background: transparent; }
+          #history-list::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+          #history-list li {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 0.5rem 1rem;
+            display: flex;
+            gap: 1rem;
+            align-items: baseline;
+            cursor: pointer;
+            transition: border-color 0.15s;
+          }
+          #history-list li:hover { border-color: var(--accent); }
+          .hist-time {
+            font-size: 0.7rem;
+            color: var(--text-dim);
+            white-space: nowrap;
+            flex-shrink: 0;
+          }
+          .hist-text {
+            font-size: 1rem;
+            word-break: break-all;
+          }
+          footer {
+            margin-top: auto;
+            font-size: 0.7rem;
+            color: var(--text-dim);
+            text-align: center;
+          }
+        </style>
+        </head>
+        <body>
+        <header>
+          <div id="status-dot"></div>
+          <h1>AITextHook — OCR Live Output</h1>
+        </header>
+
+        <div id="latest-card">
+          <div id="latest-label">Latest</div>
+          <div id="latest-text">Waiting for OCR results…</div>
+        </div>
+
+        <section id="history-section">
+          <h2>History</h2>
+          <ul id="history-list"></ul>
+        </section>
+
+        <footer>Click any history entry to copy it to the clipboard.</footer>
+
+        <script>
+          const MAX_HISTORY = {{_maxHistory}};
+          const dot  = document.getElementById('status-dot');
+          const latest = document.getElementById('latest-text');
+          const histList = document.getElementById('history-list');
+
+          let ws;
+          function connect() {
+            ws = new WebSocket('ws://localhost:' + location.port + '/ws');
+
+            ws.onopen = () => {
+              dot.className = 'connected';
+            };
+
+            ws.onclose = () => {
+              dot.className = 'error';
+              setTimeout(connect, 2000); // auto-reconnect
+            };
+
+            ws.onerror = () => {
+              dot.className = 'error';
+            };
+
+            ws.onmessage = (e) => {
+              const msg = JSON.parse(e.data);
+              // Update latest text
+              latest.textContent = msg.text;
+              latest.classList.remove('flash');
+              void latest.offsetWidth; // reflow to restart animation
+              latest.classList.add('flash');
+              setTimeout(() => latest.classList.remove('flash'), 400);
+
+              // Prepend to history
+              const li = document.createElement('li');
+              li.innerHTML =
+                '<span class="hist-time">' + msg.time + '</span>' +
+                '<span class="hist-text">' + escHtml(msg.text) + '</span>';
+              li.addEventListener('click', () => navigator.clipboard.writeText(msg.text));
+              histList.prepend(li);
+
+              // Trim to max
+              while (histList.children.length > MAX_HISTORY) {
+                histList.removeChild(histList.lastChild);
+              }
+            };
+          }
+
+          function escHtml(s) {
+            return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+          }
+
+          // Inherit port from page URL (since WS runs on same port)
+          connect();
+        </script>
+        </body>
+        </html>
+        """;
+}
