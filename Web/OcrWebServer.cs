@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
+using AITextHook.Frequency;
 
 namespace AITextHook.Web;
 
@@ -16,11 +17,15 @@ public sealed class OcrWebServer : IDisposable
     private Task? _acceptTask;
     private readonly ConcurrentDictionary<WebSocket, byte> _clients = new();
     private readonly int _maxHistory;
+    private JpdbFrequencyData? _freqData;
 
     public OcrWebServer(int maxHistory = 50)
     {
         _maxHistory = maxHistory;
     }
+
+    /// <summary>Attach a loaded frequency dataset so the /freq endpoint works.</summary>
+    public void SetFrequencyData(JpdbFrequencyData data) => _freqData = data;
 
     // ── Lifecycle ────────────────────────────────────────────────────────────
 
@@ -125,6 +130,23 @@ public sealed class OcrWebServer : IDisposable
             return;
         }
 
+        // Frequency lookup: GET /freq?word=<url-encoded-word>
+        if (req.HttpMethod == "GET" && req.Url?.AbsolutePath == "/freq")
+        {
+            resp.Headers.Add("Access-Control-Allow-Origin", "*");
+            string word = req.QueryString["word"] ?? string.Empty;
+            int? rank = _freqData?.GetRank(word);
+            var result = rank.HasValue
+                ? JsonSerializer.Serialize(new { word, rank = rank.Value, found = true })
+                : JsonSerializer.Serialize(new { word, rank = (int?)null, found = false });
+            byte[] freqBody = Encoding.UTF8.GetBytes(result);
+            resp.ContentType = "application/json; charset=utf-8";
+            resp.ContentLength64 = freqBody.Length;
+            await resp.OutputStream.WriteAsync(freqBody, ct);
+            resp.Close();
+            return;
+        }
+
         resp.StatusCode = 404;
         resp.Close();
     }
@@ -216,6 +238,57 @@ public sealed class OcrWebServer : IDisposable
             transition: color 0.3s;
           }
           #latest-text.flash { color: var(--accent); }
+          #freq-panel {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 1rem 2rem;
+            display: flex;
+            align-items: center;
+            gap: 1.5rem;
+            transition: border-color 0.2s;
+          }
+          #freq-panel.active { border-color: var(--accent); }
+          #freq-panel-label {
+            font-size: 0.75rem;
+            text-transform: uppercase;
+            letter-spacing: 0.1em;
+            color: var(--text-dim);
+            flex-shrink: 0;
+          }
+          #freq-panel-body {
+            display: flex;
+            flex-direction: column;
+            gap: 0.3rem;
+            flex: 1;
+          }
+          #freq-panel-top {
+            display: flex;
+            align-items: baseline;
+            gap: 0.75rem;
+          }
+          #ft-word {
+            font-size: 1.4rem;
+            font-weight: 700;
+            color: var(--text-main);
+          }
+          #ft-rank {
+            font-size: 0.9rem;
+            color: #7ec8e3;
+          }
+          #ft-bar {
+            height: 5px;
+            background: var(--border);
+            border-radius: 3px;
+            overflow: hidden;
+          }
+          #ft-fill {
+            height: 100%;
+            border-radius: 3px;
+            background: linear-gradient(90deg, #4caf50, #7ec8e3);
+            transition: width 0.35s ease;
+            width: 0%;
+          }
           #history-section h2 {
             font-size: 0.85rem;
             text-transform: uppercase;
@@ -281,7 +354,18 @@ public sealed class OcrWebServer : IDisposable
           <ul id="history-list"></ul>
         </section>
 
-        <footer>Click any history entry to copy it to the clipboard.</footer>
+        <div id="freq-panel">
+          <div id="freq-panel-label">Frequency</div>
+          <div id="freq-panel-body">
+            <div id="freq-panel-top">
+              <span id="ft-word">—</span>
+              <span id="ft-rank">Select text to look up</span>
+            </div>
+            <div id="ft-bar"><div id="ft-fill"></div></div>
+          </div>
+        </div>
+
+        <footer>Click any history entry to copy · Select text to see its frequency</footer>
 
         <script>
           const MAX_HISTORY = {{_maxHistory}};
@@ -315,17 +399,20 @@ public sealed class OcrWebServer : IDisposable
               latest.classList.add('flash');
               setTimeout(() => latest.classList.remove('flash'), 400);
 
-              // Prepend to history
-              const li = document.createElement('li');
-              li.innerHTML =
-                '<span class="hist-time">' + msg.time + '</span>' +
-                '<span class="hist-text">' + escHtml(msg.text) + '</span>';
-              li.addEventListener('click', () => navigator.clipboard.writeText(msg.text));
-              histList.prepend(li);
+              // Prepend to history — skip if identical to the current top entry
+              const topText = histList.firstElementChild?.querySelector('.hist-text')?.textContent;
+              if (msg.text !== topText) {
+                const li = document.createElement('li');
+                li.innerHTML =
+                  '<span class="hist-time">' + msg.time + '</span>' +
+                  '<span class="hist-text">' + escHtml(msg.text) + '</span>';
+                li.addEventListener('click', () => navigator.clipboard.writeText(msg.text));
+                histList.prepend(li);
 
-              // Trim to max
-              while (histList.children.length > MAX_HISTORY) {
-                histList.removeChild(histList.lastChild);
+                // Trim to max
+                while (histList.children.length > MAX_HISTORY) {
+                  histList.removeChild(histList.lastChild);
+                }
               }
             };
           }
@@ -333,6 +420,41 @@ public sealed class OcrWebServer : IDisposable
           function escHtml(s) {
             return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
           }
+
+          // ── Frequency panel on text selection ────────────────────────────
+          const freqPanel = document.getElementById('freq-panel');
+          const ftWord    = document.getElementById('ft-word');
+          const ftRank    = document.getElementById('ft-rank');
+          const ftFill    = document.getElementById('ft-fill');
+          const TOTAL_WORDS = 500000; // approximate vocab size for bar scaling
+
+          document.addEventListener('mouseup', async () => {
+            const sel = window.getSelection();
+            const word = sel ? sel.toString().trim() : '';
+            if (!word) return;
+
+            try {
+              const res = await fetch('/freq?word=' + encodeURIComponent(word));
+              const data = await res.json();
+              ftWord.textContent = data.word;
+              if (data.found) {
+                ftRank.textContent = `Rank #${data.rank.toLocaleString()}`;
+                // bar: rank 1 = 100% fill, higher rank = less fill (log scale)
+                const pct = Math.max(2, 100 - (Math.log10(data.rank) / Math.log10(TOTAL_WORDS)) * 100);
+                ftFill.style.width = pct.toFixed(1) + '%';
+                freqPanel.classList.add('active');
+              } else {
+                ftRank.textContent = 'Not in frequency list';
+                ftFill.style.width = '0%';
+                freqPanel.classList.remove('active');
+              }
+            } catch (err) {
+              ftWord.textContent = '—';
+              ftRank.textContent = 'Error fetching data';
+              ftFill.style.width = '0%';
+              freqPanel.classList.remove('active');
+            }
+          });
 
           // Inherit port from page URL (since WS runs on same port)
           connect();

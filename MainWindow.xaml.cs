@@ -1,6 +1,8 @@
 ﻿using System.Diagnostics;
+using System.IO;
 using System.Windows;
 using AITextHook.Capture;
+using AITextHook.Frequency;
 using AITextHook.Ocr;
 using AITextHook.Settings;
 using AITextHook.UI;
@@ -20,12 +22,44 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        LoadFrequencyData();
         _webServer.Start(5000);
         Closed += (_, _) =>
         {
             _scanLoop?.Dispose();
             _webServer.Stop();
         };
+    }
+
+    private void LoadFrequencyData()
+    {
+        // Look for the CSV next to the exe first, then in the project root during dev
+        var candidates = new[]
+        {
+            Path.Combine(AppContext.BaseDirectory, "jpdb_v2.2_freq_list_2024-10-13.csv"),
+            Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..",
+                         "jpdb_v2.2_freq_list_2024-10-13.csv"),
+        };
+
+        foreach (var path in candidates)
+        {
+            var full = Path.GetFullPath(path);
+            if (!File.Exists(full)) continue;
+            try
+            {
+                var data = new JpdbFrequencyData();
+                data.Load(full);
+                _webServer.SetFrequencyData(data);
+                StatusLabel.Text = $"Frequency data loaded ({data.TotalEntries:N0} entries).";
+                return;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[Freq] Failed to load {full}: {ex.Message}");
+            }
+        }
+
+        System.Diagnostics.Debug.WriteLine("[Freq] No frequency CSV found — tooltip will show 'not found'.");
     }
 
     private void SelectRegionBtn_Click(object sender, RoutedEventArgs e)
