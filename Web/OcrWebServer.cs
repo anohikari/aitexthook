@@ -217,11 +217,18 @@ public sealed class OcrWebServer : IDisposable
           }
           #status-dot.connected { background: #4caf50; box-shadow: 0 0 6px #4caf50; }
           #status-dot.error     { background: var(--accent); box-shadow: 0 0 6px var(--accent); }
+          #top-row {
+            display: flex;
+            gap: 1rem;
+            align-items: stretch;
+          }
           #latest-card {
             background: var(--surface);
             border: 1px solid var(--border);
             border-radius: 12px;
             padding: 1.5rem 2rem;
+            flex: 1;
+            min-width: 0;
           }
           #latest-label {
             font-size: 0.75rem;
@@ -235,17 +242,18 @@ public sealed class OcrWebServer : IDisposable
             line-height: 1.5;
             word-break: break-all;
             min-height: 3rem;
-            transition: color 0.3s;
           }
-          #latest-text.flash { color: var(--accent); }
           #freq-panel {
             background: var(--surface);
             border: 1px solid var(--border);
             border-radius: 12px;
-            padding: 1rem 2rem;
+            padding: 1rem 1.5rem;
             display: flex;
-            align-items: center;
-            gap: 1.5rem;
+            flex-direction: column;
+            justify-content: center;
+            gap: 0.5rem;
+            width: 220px;
+            flex-shrink: 0;
             transition: border-color 0.2s;
           }
           #freq-panel.active { border-color: var(--accent); }
@@ -254,18 +262,17 @@ public sealed class OcrWebServer : IDisposable
             text-transform: uppercase;
             letter-spacing: 0.1em;
             color: var(--text-dim);
-            flex-shrink: 0;
           }
           #freq-panel-body {
             display: flex;
             flex-direction: column;
             gap: 0.3rem;
-            flex: 1;
           }
           #freq-panel-top {
             display: flex;
             align-items: baseline;
-            gap: 0.75rem;
+            gap: 0.5rem;
+            flex-wrap: wrap;
           }
           #ft-word {
             font-size: 1.4rem;
@@ -273,7 +280,7 @@ public sealed class OcrWebServer : IDisposable
             color: var(--text-main);
           }
           #ft-rank {
-            font-size: 0.9rem;
+            font-size: 0.82rem;
             color: #7ec8e3;
           }
           #ft-bar {
@@ -344,26 +351,28 @@ public sealed class OcrWebServer : IDisposable
           <h1>AITextHook — OCR Live Output</h1>
         </header>
 
-        <div id="latest-card">
-          <div id="latest-label">Latest</div>
-          <div id="latest-text">Waiting for OCR results…</div>
+        <div id="top-row">
+          <div id="latest-card">
+            <div id="latest-label">Latest</div>
+            <div id="latest-text">Waiting for OCR results…</div>
+          </div>
+
+          <div id="freq-panel">
+            <div id="freq-panel-label">Frequency</div>
+            <div id="freq-panel-body">
+              <div id="freq-panel-top">
+                <span id="ft-word">—</span>
+                <span id="ft-rank">Select text to look up</span>
+              </div>
+              <div id="ft-bar"><div id="ft-fill"></div></div>
+            </div>
+          </div>
         </div>
 
         <section id="history-section">
           <h2>History</h2>
           <ul id="history-list"></ul>
         </section>
-
-        <div id="freq-panel">
-          <div id="freq-panel-label">Frequency</div>
-          <div id="freq-panel-body">
-            <div id="freq-panel-top">
-              <span id="ft-word">—</span>
-              <span id="ft-rank">Select text to look up</span>
-            </div>
-            <div id="ft-bar"><div id="ft-fill"></div></div>
-          </div>
-        </div>
 
         <footer>Click any history entry to copy · Select text to see its frequency</footer>
 
@@ -394,14 +403,10 @@ public sealed class OcrWebServer : IDisposable
               const msg = JSON.parse(e.data);
               // Update latest text
               latest.textContent = msg.text;
-              latest.classList.remove('flash');
-              void latest.offsetWidth; // reflow to restart animation
-              latest.classList.add('flash');
-              setTimeout(() => latest.classList.remove('flash'), 400);
 
-              // Prepend to history — skip if identical to the current top entry
+              // Prepend to history — skip if fuzzy-duplicate of the current top entry
               const topText = histList.firstElementChild?.querySelector('.hist-text')?.textContent;
-              if (msg.text !== topText) {
+              if (!isFuzzyDuplicate(msg.text, topText)) {
                 const li = document.createElement('li');
                 li.innerHTML =
                   '<span class="hist-time">' + msg.time + '</span>' +
@@ -419,6 +424,29 @@ public sealed class OcrWebServer : IDisposable
 
           function escHtml(s) {
             return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+          }
+
+          function isFuzzyDuplicate(a, b) {
+            if (!a || !b) return false;
+            if (a === b) return true;
+            const maxLen = Math.max(a.length, b.length);
+            const dist = levenshtein(a, b);
+            const threshold = Math.max(2, Math.floor(maxLen / 10));
+            return dist <= threshold;
+          }
+
+          function levenshtein(s, t) {
+            const n = s.length, m = t.length;
+            const d = Array.from({length: n + 1}, () => new Array(m + 1).fill(0));
+            for (let i = 0; i <= n; i++) d[i][0] = i;
+            for (let j = 0; j <= m; j++) d[0][j] = j;
+            for (let i = 1; i <= n; i++) {
+              for (let j = 1; j <= m; j++) {
+                const cost = s[i-1] === t[j-1] ? 0 : 1;
+                d[i][j] = Math.min(d[i-1][j] + 1, d[i][j-1] + 1, d[i-1][j-1] + cost);
+              }
+            }
+            return d[n][m];
           }
 
           // ── Frequency panel on text selection ────────────────────────────
