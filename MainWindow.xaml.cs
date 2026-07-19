@@ -24,11 +24,24 @@ public partial class MainWindow : Window
         InitializeComponent();
         LoadFrequencyData();
         _webServer.Start(5000);
+        OpenBrowser();
         Closed += (_, _) =>
         {
             _scanLoop?.Dispose();
             _webServer.Stop();
         };
+    }
+
+    private static void OpenBrowser()
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("http://localhost:5000/") { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[Browser] Failed to open: {ex.Message}");
+        }
     }
 
     private void LoadFrequencyData()
@@ -92,9 +105,10 @@ public partial class MainWindow : Window
 
             RegionLabel.Text = $"({region.X}, {region.Y})  {region.Width}×{region.Height}";
             StartStopBtn.IsEnabled = true;
-            StatusLabel.Text = "Region selected. Press Start.";
+            StatusLabel.Text = "Region selected.";
 
-            if (wasRunning) StartScan();
+            // Automatically begin scanning as soon as a region is chosen
+            StartScan();
         }
     }
 
@@ -185,10 +199,7 @@ public partial class MainWindow : Window
         return d[n, m];
     }
 
-    private void OpenBrowserBtn_Click(object sender, RoutedEventArgs e)
-    {
-        Process.Start(new ProcessStartInfo("http://localhost:5000/") { UseShellExecute = true });
-    }
+    private void OpenBrowserBtn_Click(object sender, RoutedEventArgs e) => OpenBrowser();
 
     private int ParseInterval()
     {
